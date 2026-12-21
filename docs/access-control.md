@@ -64,7 +64,8 @@ password in the clear. Only `starttls_required` refuses before the password is s
   bans.
 - Bans apply to all ports, are kept in memory, and end on restart. They also end early if failures
   from 100,000 other addresses fill the table.
-- The log records the start of a ban and the addresses it covers, but not the logins refused during it.
+- The log records the start of a ban and the addresses it covers, but not the logins refused during
+  it.
 
 ## Home directories
 

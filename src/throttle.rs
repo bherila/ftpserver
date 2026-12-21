@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{sync::OwnedMutexGuard, time::Instant};
 
-/// Logins that one address may have waiting. A client can send passwords without waiting for the
+/// Logins that one address may have in progress or waiting. A client can send passwords without waiting for the
 /// answers, so without a limit it could pile up any number of them.
 const MAX_WAITING: usize = 100;
 /// Addresses to remember, which takes tens of megabytes at most.
