@@ -46,6 +46,7 @@ FTP client ── control connection ──> ports[]            one listener per
 | `src/main.rs` | Command line, startup and shutdown |
 | `src/config.rs` | Reading and validating the configuration |
 | `src/auth.rs` | Address ranges, passwords and accounts |
+| `src/throttle.rs` | Bans and login limits per client address |
 | `src/access.rs` | Rights and how they are inherited |
 | `src/paths.rs` | Turning client paths into safe storage paths |
 | `src/storage.rs` | File operations on either kind of storage |

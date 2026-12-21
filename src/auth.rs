@@ -3,6 +3,7 @@
 use crate::{
     access::AccessMap,
     config::{self, Config},
+    throttle::Throttle,
 };
 use anyhow::{Result, anyhow};
 use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::phc::PasswordHash};
@@ -16,7 +17,9 @@ use unftp_core::auth::{
     UserDetailError, UserDetailProvider,
 };
 
-/// Each check needs about 19 MiB, so this bounds what a password-guessing flood can use.
+/// Each check needs about 19 MiB, so this bounds what a password-guessing flood can use. An
+/// address has only one check at a time, so a single client cannot take every place. Many
+/// addresses together can still make other logins wait.
 const CONCURRENT_PASSWORD_CHECKS: usize = 2;
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -62,6 +65,7 @@ pub struct Accounts {
     /// Checked for unknown names so that they take as long as a wrong password.
     decoy_hash: String,
     checks: Arc<Semaphore>,
+    throttle: Throttle,
 }
 
 impl fmt::Debug for Accounts {
@@ -112,6 +116,7 @@ impl Accounts {
             ranges,
             decoy_hash: hash_password("decoy")?,
             checks: Arc::new(Semaphore::new(CONCURRENT_PASSWORD_CHECKS)),
+            throttle: Throttle::new(&config.auto_ban),
         })
     }
 
@@ -138,6 +143,33 @@ impl Authenticator for Accounts {
     ) -> Result<Principal, AuthenticationError> {
         let ip = creds.source_ip.to_canonical();
         let encrypted = creds.command_channel_security == ChannelEncryptionState::Tls;
+        // Not logged, so that a client that keeps trying cannot flood the log.
+        let Some(turn) = self.throttle.turn(ip).await else {
+            return Err(AuthenticationError::BadPassword);
+        };
+        let result = self.check(username, creds, ip, encrypted).await;
+        match result {
+            Ok(_) => turn.succeeded(username),
+            // Counts every refusal, even with the right password: a client that is never banned
+            // would otherwise learn that the password was right.
+            Err(_) => {
+                if let Some(banned) = turn.failed(username) {
+                    warn!(%ip, %banned, "address banned after repeated failed logins");
+                }
+            }
+        }
+        result
+    }
+}
+
+impl Accounts {
+    async fn check(
+        &self,
+        username: &str,
+        creds: &Credentials,
+        ip: IpAddr,
+        encrypted: bool,
+    ) -> Result<Principal, AuthenticationError> {
         if !self.address_permitted(ip, encrypted) {
             warn!(user = ?username, %ip, encrypted, "login refused by ip_ranges");
             return Err(AuthenticationError::IpDisallowed);
@@ -167,15 +199,12 @@ impl Authenticator for Accounts {
             }
             _ => {
                 warn!(user = ?username, %ip, "login failed");
-                // libunftp does not count BadUser towards a ban, so unknown and disabled
-                // accounts are reported the same way as a wrong password.
+                // Unknown and disabled accounts look the same as a wrong password.
                 Err(AuthenticationError::BadPassword)
             }
         }
     }
-}
 
-impl Accounts {
     async fn password_matches(
         &self,
         hash: String,

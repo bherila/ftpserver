@@ -1,6 +1,6 @@
 [package]
 name = "ftpserver"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Small FTP and FTPS server that stores files in a local directory or S3-compatible storage"
 license = "MIT"
@@ -32,6 +32,9 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unftp-core = "0.1.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

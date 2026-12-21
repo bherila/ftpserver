@@ -94,6 +94,7 @@ class Server:
         }
         config["tls"].update(overrides.pop("tls", {}))
         config.update(overrides)
+        self.port = config["ports"][0]["port"]
         self.config = base / "config.yaml"
         self.config.write_text(json.dumps(config))
         self.log = open(base / "log", "w+")
@@ -112,6 +113,8 @@ class Server:
                 time.sleep(0.05)
 
     def stop(self):
+        if self.log.closed:
+            return self.process.returncode
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
         code = self.process.wait(30)
@@ -469,7 +472,34 @@ class Security(TestCase):
         server.connect("app").close()
         for name in ("app", "stranger", "app"):
             self.refused(server.connect, name, password="wrong")
+        # A pause before refusing the right password would give it away.
+        start = time.monotonic()
         self.refused(server.connect, "app")
+        self.assertLess(time.monotonic() - start, 1)
+        # Refusals during a ban cost nothing, so logging each one would let a client flood the log.
+        with socket.create_connection((HOST, server.port), 10) as flood:
+            flood.sendall(b"USER app\r\nPASS wrong\r\n" * 500)
+            flood.shutdown(socket.SHUT_WR)
+            while flood.recv(65536):
+                pass
+        server.stop()
+        self.assertIn("address banned", server.output)
+        self.assertLess(len(server.output.splitlines()), 50)
+
+    def test_password_flood(self):
+        """One client's queued guesses must not hold up another client's login."""
+        other = free_port()
+        server = self.start(
+            ports=[{"address": HOST, "port": free_port(), "security": "none"},
+                   {"address": "::1", "port": other, "security": "none"}],
+            ip_ranges=[{"name": "all", "addresses": [HOST, "::1"], "require_tls": False}],
+        )
+        with socket.create_connection(("::1", other), 10) as flood:
+            flood.sendall(b"USER app\r\n" + b"PASS wrong\r\n" * 3000)
+            time.sleep(0.3)
+            start = time.monotonic()
+            server.connect("app").close()
+            self.assertLess(time.monotonic() - start, 1)
 
     def test_stalled_transfers_end(self):
         server = self.start(transfer_timeout_seconds=1)

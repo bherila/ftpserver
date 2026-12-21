@@ -1,7 +1,7 @@
 # Access control
 
 A login must pass each of these in turn. A client is told only that the login failed; the log
-gives the reason.
+gives the reason, except as noted under [Passwords and bans](#passwords-and-bans).
 
 1. The address is not banned.
 2. The address range allows it, over this kind of connection.
@@ -50,9 +50,22 @@ password in the clear. Only `starttls_required` refuses before the password is s
 
 - Passwords are stored as Argon2 hashes and are never logged.
 - Unknown accounts take as long to refuse as wrong passwords.
-- At most two passwords are checked at a time, which bounds the memory an attack can use.
-- After `max_failed_logins` failures in a row, the address is refused, even with the right
-  password, until `minutes` have passed. Bans are kept in memory per port, and end on restart.
+- At most two passwords are checked at a time, which bounds the memory an attack can use, and only
+  one per client address, so a single client cannot hold up everyone else's logins. An attacker with
+  thousands of addresses still can: every address with a guess waiting adds one check to the queue.
+  Where the clients' addresses are known, allow only those in the firewall.
+- An address can have 100 logins at once, counting the one being checked. More are refused without
+  a log entry.
+- After `max_failed_logins` failures, the address is refused, even with the right password, until
+  `minutes` have passed without another failure. The password is not checked, so the refusal does
+  not reveal whether it was right.
+- A successful login clears the address's failures for that account, but not for other accounts.
+- An IPv6 `/64` network counts as one address, so clients in the same network share its limits and
+  bans.
+- Bans apply to all ports, are kept in memory, and end on restart. They also end early if failures
+  from 100,000 other addresses fill the table.
+- The log records the start of a ban and the addresses it covers, but not the logins refused during
+  it.
 
 ## Home directories
 
@@ -88,6 +101,10 @@ Homes can be separate, shared or nested in any combination:
 | `none` | none |
 | `read_only` | `list`, `read` |
 | `full` | `list`, `read`, `write`, `delete` |
+
+An account with any right on a directory can ask for the size and date of a file in it by name
+(`SIZE`, `MDTM`, `MLST`), even without `list`. Appending and renaming need this. An account that
+must not learn whether a file exists needs `none`.
 
 `write` includes replacing an existing file. There is no right for creating only.
 
