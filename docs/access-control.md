@@ -50,9 +50,15 @@ password in the clear. Only `starttls_required` refuses before the password is s
 
 - Passwords are stored as Argon2 hashes and are never logged.
 - Unknown accounts take as long to refuse as wrong passwords.
-- At most two passwords are checked at a time, which bounds the memory an attack can use.
+- At most two passwords are checked at a time, which bounds the memory an attack can use, and only
+  one per client address, so a single client cannot hold up everyone else's logins.
+- An address can have 100 logins waiting. More are refused at once.
 - After `max_failed_logins` failures in a row, the address is refused, even with the right
-  password, until `minutes` have passed. Bans are kept in memory per port, and end on restart.
+  password, until `minutes` have passed without another failure. The password is not checked, so
+  the refusal does not reveal whether it was right.
+- An IPv6 `/64` network counts as one address.
+- Bans apply to all ports, are kept in memory, and end on restart. The log records the start of a
+  ban, but not the attempts refused during it.
 
 ## Home directories
 
@@ -88,6 +94,10 @@ Homes can be separate, shared or nested in any combination:
 | `none` | none |
 | `read_only` | `list`, `read` |
 | `full` | `list`, `read`, `write`, `delete` |
+
+An account with any right on a directory can ask for the size and date of a file in it by name
+(`SIZE`, `MDTM`, `MLST`), even without `list`. Appending and renaming need this. An account that
+must not learn whether a file exists needs `none`.
 
 `write` includes replacing an existing file. There is no right for creating only.
 

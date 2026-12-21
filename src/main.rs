@@ -3,15 +3,14 @@ mod auth;
 mod config;
 mod paths;
 mod storage;
+mod throttle;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use config::{Config, Port, Security};
 use libunftp::{
     ServerBuilder,
-    options::{
-        ActivePassiveMode, FailedLoginsBlock, FailedLoginsPolicy, FtpsRequired, Shutdown, SiteMd5,
-    },
+    options::{ActivePassiveMode, FtpsRequired, Shutdown, SiteMd5},
 };
 use std::{io::BufRead, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -20,7 +19,7 @@ use tokio::{
     sync::watch,
     task::JoinSet,
 };
-use tracing::{info, warn};
+use tracing::{Level, info, warn};
 use tracing_subscriber::{EnvFilter, Layer, filter::filter_fn, prelude::*};
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
@@ -53,13 +52,18 @@ fn main() -> Result<()> {
     }
 
     // Without spans: libunftp's contain a dump of the whole session, storage settings included.
+    // Without its warnings about refused logins either: `auth` logs those, and stops during a ban.
     tracing_subscriber::registry()
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(false)
-                .with_filter(filter_fn(|metadata| !metadata.is_span())),
+                .with_filter(filter_fn(|metadata| {
+                    !metadata.is_span()
+                        && !(*metadata.level() == Level::WARN
+                            && metadata.target() == "libunftp::server::controlchan::commands::pass")
+                })),
         )
         .init();
     rustls::crypto::aws_lc_rs::default_provider()
@@ -172,13 +176,6 @@ fn build_server(
 
     if let Some(host) = &config.passive.host {
         builder = builder.passive_host(host.as_str());
-    }
-    if config.auto_ban.enabled {
-        builder = builder.failed_logins_policy(FailedLoginsPolicy::new(
-            config.auto_ban.max_failed_logins,
-            Duration::from_secs(config.auto_ban.minutes * 60),
-            FailedLoginsBlock::IP,
-        ));
     }
     if port.security != Security::None
         && let Some(tls) = &config.tls

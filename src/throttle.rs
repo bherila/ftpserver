@@ -1,0 +1,215 @@
+//! Limits on password checks per client address.
+//!
+//! libunftp has a ban of its own, but it applies it only after the password has been checked. A
+//! banned client could still keep the server busy, and could tell the right password from the
+//! wrong ones by how long the refusal took. Here a banned client is refused before any check.
+
+use crate::config::AutoBan;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv6Addr},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+use tokio::sync::OwnedMutexGuard;
+
+/// Logins that one address may have waiting. A client can send passwords without waiting for the
+/// answers, so without a limit it could pile up any number of them.
+const MAX_WAITING: usize = 100;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Address {
+    /// Held during a check. Clones of the `Arc` count the logins in progress or waiting.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    failures: u32,
+    last_failure: Option<Instant>,
+}
+
+struct State {
+    addresses: HashMap<IpAddr, Address>,
+    pruned: Instant,
+}
+
+pub struct Throttle {
+    /// Zero turns bans off.
+    max_failures: u32,
+    ban: Duration,
+    state: Mutex<State>,
+}
+
+/// Permission to check one password. The address's next login waits until this is dropped.
+pub struct Turn<'a> {
+    throttle: &'a Throttle,
+    address: IpAddr,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl Throttle {
+    pub fn new(config: &AutoBan) -> Throttle {
+        Throttle {
+            max_failures: if config.enabled {
+                config.max_failed_logins
+            } else {
+                0
+            },
+            ban: Duration::from_secs(config.minutes * 60),
+            state: Mutex::new(State {
+                addresses: HashMap::new(),
+                pruned: Instant::now(),
+            }),
+        }
+    }
+
+    /// Waits for the address's turn. `None` if it is banned or has too many logins waiting.
+    pub async fn turn(&self, ip: IpAddr) -> Option<Turn<'_>> {
+        let address = group(ip);
+        let turn = {
+            let mut state = self.state();
+            if state.pruned.elapsed() > PRUNE_INTERVAL {
+                state.pruned = Instant::now();
+                state.addresses.retain(|_, entry| {
+                    Arc::strong_count(&entry.turn) > 1 || self.recent_failures(entry) > 0
+                });
+            }
+            let entry = state.addresses.entry(address).or_default();
+            if self.banned(entry) || Arc::strong_count(&entry.turn) > MAX_WAITING {
+                return None;
+            }
+            Arc::clone(&entry.turn)
+        };
+        let guard = turn.lock_owned().await;
+        // The logins ahead of this one may have led to a ban.
+        let banned = self
+            .state()
+            .addresses
+            .get(&address)
+            .is_some_and(|entry| self.banned(entry));
+        (!banned).then_some(Turn {
+            throttle: self,
+            address,
+            _guard: guard,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn recent_failures(&self, entry: &Address) -> u32 {
+        match entry.last_failure {
+            Some(at) if at.elapsed() < self.ban => entry.failures,
+            _ => 0,
+        }
+    }
+
+    fn banned(&self, entry: &Address) -> bool {
+        self.max_failures > 0 && self.recent_failures(entry) >= self.max_failures
+    }
+}
+
+impl Turn<'_> {
+    pub fn succeeded(self) {
+        let mut state = self.throttle.state();
+        let entry = state.addresses.entry(self.address).or_default();
+        entry.failures = 0;
+        entry.last_failure = None;
+    }
+
+    /// Returns whether the address is now banned.
+    pub fn failed(self) -> bool {
+        let mut state = self.throttle.state();
+        let entry = state.addresses.entry(self.address).or_default();
+        entry.failures = self.throttle.recent_failures(entry).saturating_add(1);
+        entry.last_failure = Some(Instant::now());
+        self.throttle.banned(entry)
+    }
+}
+
+/// One IPv6 customer usually has a whole /64, so its addresses count as one.
+fn group(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into(),
+        ip => ip,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn throttle(max_failures: u32, ban: Duration) -> Throttle {
+        let mut throttle = Throttle::new(&AutoBan::default());
+        throttle.max_failures = max_failures;
+        throttle.ban = ban;
+        throttle
+    }
+
+    async fn fail(throttle: &Throttle, ip: &str) -> bool {
+        throttle.turn(ip.parse().unwrap()).await.unwrap().failed()
+    }
+
+    async fn refused(throttle: &Throttle, ip: &str) -> bool {
+        throttle.turn(ip.parse().unwrap()).await.is_none()
+    }
+
+    #[tokio::test]
+    async fn bans_one_address_until_the_time_is_up() {
+        let throttle = throttle(2, Duration::from_millis(200));
+        assert!(!fail(&throttle, "192.0.2.1").await);
+        assert!(fail(&throttle, "::ffff:192.0.2.1").await);
+        assert!(refused(&throttle, "192.0.2.1").await);
+        assert!(!refused(&throttle, "192.0.2.2").await);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!fail(&throttle, "192.0.2.1").await);
+    }
+
+    #[tokio::test]
+    async fn success_starts_the_count_again() {
+        let throttle = throttle(2, Duration::from_secs(60));
+        assert!(!fail(&throttle, "192.0.2.1").await);
+        let turn = throttle.turn("192.0.2.1".parse().unwrap()).await;
+        turn.unwrap().succeeded();
+        assert!(!fail(&throttle, "192.0.2.1").await);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_network_counts_as_one_address() {
+        let throttle = throttle(1, Duration::from_secs(60));
+        assert!(fail(&throttle, "2001:db8::1").await);
+        assert!(refused(&throttle, "2001:db8::ffff:0:0:2").await);
+        assert!(!refused(&throttle, "2001:db8:0:1::1").await);
+    }
+
+    #[tokio::test]
+    async fn waiting_logins_are_limited_and_see_a_new_ban() {
+        let throttle = throttle(1, Duration::from_secs(60));
+        let ip = "192.0.2.1".parse().unwrap();
+        let first = throttle.turn(ip).await.unwrap();
+        let waiting =
+            futures_util::future::join_all((0..MAX_WAITING + 50).map(|_| throttle.turn(ip)));
+        let (_, turns) = tokio::join!(
+            async {
+                tokio::task::yield_now().await;
+                // The first login holds one of the places.
+                let entries = throttle.state();
+                assert_eq!(
+                    Arc::strong_count(&entries.addresses[&ip].turn),
+                    MAX_WAITING + 1
+                );
+                drop(entries);
+                assert!(first.failed());
+            },
+            waiting
+        );
+        assert!(turns.iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn without_bans_failures_do_not_refuse() {
+        let throttle = throttle(0, Duration::from_secs(60));
+        for _ in 0..20 {
+            assert!(!fail(&throttle, "192.0.2.1").await);
+        }
+    }
+}

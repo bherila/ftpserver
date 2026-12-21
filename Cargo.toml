@@ -1,6 +1,6 @@
 [package]
 name = "ftpserver"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Small FTP and FTPS server that stores files in a local directory or S3-compatible storage"
 license = "MIT"
