@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""End-to-end tests: real FTP clients against the real binary.
+
+    python3 tests/e2e.py                                      # local directory
+    scripts/with-garage.sh python3 tests/e2e.py --storage s3  # S3
+
+For another S3 service, set the TEST_S3_* variables and run with --storage s3. Everything is
+written under a random prefix, which is not removed afterwards.
+"""
+
+import argparse
+import concurrent.futures
+import ftplib
+import hashlib
+import io
+import json
+import os
+import pathlib
+import random
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PASSWORD = "correct horse"
+HOST = "127.0.0.1"
+MIB = 1024 * 1024
+OPTIONS = argparse.Namespace(binary=str(ROOT / "target/debug/ftpserver"), storage="local")
+
+
+def free_port():
+    with socket.create_server((HOST, 0)) as sock:
+        return sock.getsockname()[1]
+
+
+def binary(*args, **kwargs):
+    return subprocess.run([OPTIONS.binary, *args], capture_output=True, text=True, **kwargs)
+
+
+class Server:
+    """A running server. JSON is valid YAML, so the configuration is written as JSON."""
+
+    password_hash = None
+    next_passive = random.randrange(20000, 28000, 200)
+
+    def __init__(self, accounts, security="starttls_optional", **overrides):
+        self.dir = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self.dir.name)
+        if not Server.password_hash:
+            result = binary("hash-password", input=PASSWORD + "\n", check=True)
+            Server.password_hash = result.stdout.strip()
+        self.cert = base / "cert.pem"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+             "-keyout", base / "key.pem", "-out", self.cert],
+            check=True, capture_output=True,
+        )
+        self.prefix = f"e2e-{uuid.uuid4().hex}"
+        if OPTIONS.storage == "local":
+            (base / "data").mkdir()
+            storage = {"type": "local", "path": str(base / "data")}
+        else:
+            storage = {"type": "s3", **{
+                key: os.environ[f"TEST_S3_{key.upper()}"]
+                for key in ("endpoint", "region", "bucket", "access_key_id", "secret_access_key")
+            }}  # fmt: skip
+        self.port = free_port()
+        first = Server.next_passive
+        Server.next_passive += 100
+        config = {
+            "ports": [{"address": HOST, "port": self.port, "security": security}],
+            "tls": {
+                "certificate_file": str(self.cert),
+                "private_key_file": str(base / "key.pem"),
+            },
+            "passive": {"ports": f"{first}-{first + 99}"},
+            "active_mode": True,
+            "ip_ranges": [{"name": "test", "addresses": [HOST], "require_tls": False}],
+            "auto_ban": {"enabled": False},
+            "storage": storage,
+            "accounts": [
+                {"password_hash": self.password_hash, **a, "home": f"/{self.prefix}{a['home']}"}
+                for a in accounts
+            ],
+        }
+        config["tls"].update(overrides.pop("tls", {}))
+        config.update(overrides)
+        self.config = base / "config.yaml"
+        self.config.write_text(json.dumps(config))
+        self.log = open(base / "log", "w+")
+        self.process = subprocess.Popen(
+            [OPTIONS.binary, "--config", self.config], stderr=self.log, stdout=self.log
+        )
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                socket.create_connection((HOST, self.port), 1).close()
+                return
+            except OSError:
+                if self.process.poll() is not None or time.monotonic() > deadline:
+                    self.stop()
+                    raise RuntimeError("server did not start:\n" + self.output) from None
+                time.sleep(0.05)
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGTERM)
+        code = self.process.wait(30)
+        self.log.seek(0)
+        self.output = self.log.read()
+        self.log.close()
+        self.dir.cleanup()
+        return code
+
+    def connect(self, user, password=PASSWORD, tls=False):
+        if tls:
+            context = ssl.create_default_context(cafile=self.cert)
+            ftp = ftplib.FTP_TLS(context=context, timeout=60)
+            ftp.connect("localhost", self.port)
+        else:
+            ftp = ftplib.FTP(timeout=60)
+            ftp.connect(HOST, self.port)
+        try:
+            ftp.login(user, password)
+            if tls:
+                ftp.prot_p()
+        except BaseException:
+            ftp.close()
+            raise
+        return ftp
+
+
+def upload(ftp, path, data, command="STOR"):
+    ftp.storbinary(f"{command} {path}", io.BytesIO(data))
+
+
+def download(ftp, path):
+    out = io.BytesIO()
+    ftp.retrbinary(f"RETR {path}", out.write)
+    return out.getvalue()
+
+
+class TestCase(unittest.TestCase):
+    def login(self, user, server=None, **kwargs):
+        ftp = (server or self.server).connect(user, **kwargs)
+        self.addCleanup(ftp.close)
+        return ftp
+
+    def refused(self, call, *args, **kwargs):
+        with self.assertRaises(ftplib.error_perm) as caught:
+            call(*args, **kwargs)
+        return str(caught.exception)
+
+
+class Files(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server([
+            {"name": "root", "home": "/", "access": "full"},
+            {"name": "app", "home": "/app", "access": "full"},
+            {"name": "app2", "home": "/app", "access": "full"},
+            {"name": "nested", "home": "/app/in/ner", "access": "full"},
+        ], transfer_timeout_seconds=15)  # fmt: skip
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.server.stop()
+        assert code == 0, f"exit code {code}\n{cls.server.output}"
+        assert "panicked" not in cls.server.output, cls.server.output
+        assert PASSWORD not in cls.server.output, "password was logged"
+        secret = os.environ.get("TEST_S3_SECRET_ACCESS_KEY")
+        assert not secret or secret not in cls.server.output, "storage secret was logged"
+        assert "Successful STOR" in cls.server.output, "transfers were not logged"
+        assert max(map(len, cls.server.output.splitlines())) < 1000, "session dumped to the log"
+
+    def setUp(self):
+        self.ftp = self.login("app")
+        self.work = f"/{self.id().rsplit('.', 1)[-1]}"
+        self.ftp.mkd(self.work)
+        self.ftp.cwd(self.work)
+
+    def test_round_trip(self):
+        for size in (0, 1, 8 * MIB, 17 * MIB + 3):
+            data = random.randbytes(size)
+            upload(self.ftp, "file.bin", data)
+            self.assertEqual(self.ftp.size("file.bin"), size)
+            self.assertTrue(download(self.ftp, "file.bin") == data, f"{size} bytes differ")
+        self.assertRegex(self.ftp.sendcmd("MDTM file.bin"), r"^213 20\d{12}")
+        self.refused(download, self.ftp, "absent")
+
+    def test_awkward_names(self):
+        for name in ("with space.txt", "ünï–code.txt", "a+b%20c&d#e.txt", " lead", "-dash"):
+            upload(self.ftp, f"{self.work}/{name}", name.encode())
+            self.assertEqual(download(self.ftp, f"{self.work}/{name}"), name.encode())
+            self.assertIn(name, self.ftp.nlst(self.work))
+        self.refused(upload, self.ftp, "x" * 256, b"")
+
+    def test_listings(self):
+        upload(self.ftp, "a.csv", b"12345")
+        upload(self.ftp, "b.txt", b"")
+        self.ftp.mkd("sub")
+        lines = []
+        self.ftp.retrlines("LIST", lines.append)
+        self.assertEqual(len(lines), 3)
+        a, b, sub = lines
+        self.assertRegex(a, r"^-rw-r--r-- .* 5 \w{3} \d\d \d\d:\d\d a\.csv$")
+        self.assertRegex(b, r"^-rw-r--r-- .* 0 .* b\.txt$")
+        self.assertRegex(sub, r"^drwxr-xr-x .* sub$")
+        facts = dict(self.ftp.mlsd())
+        self.assertEqual((facts["a.csv"]["type"], facts["a.csv"]["size"]), ("file", "5"))
+        self.assertEqual(facts["sub"]["type"], "dir")
+        self.assertEqual(self.ftp.nlst(), ["a.csv", "b.txt", "sub"])
+        self.assertEqual(self.ftp.nlst("*.csv"), ["a.csv"])
+        self.assertEqual(self.ftp.nlst("/test_listings/?.txt"), ["b.txt"])
+        self.assertEqual(self.ftp.nlst("*.none"), [])
+        self.assertEqual(self.ftp.nlst("a.csv"), ["a.csv"])
+        self.assertEqual(self.ftp.nlst("sub"), [])
+        self.refused(self.ftp.nlst, "absent")
+
+    def test_append(self):
+        big = random.randbytes(9 * MIB)
+        upload(self.ftp, "log", b"one,", "APPE")
+        upload(self.ftp, "log", b"two,", "APPE")
+        upload(self.ftp, "log", big, "APPE")
+        self.assertTrue(download(self.ftp, "log") == b"one,two," + big)
+        self.refused(self.ftp.sendcmd, "REST 4")
+
+    def test_rename(self):
+        upload(self.ftp, "a.tmp", b"new")
+        upload(self.ftp, "a", b"old")
+        self.ftp.rename("a.tmp", "a")
+        self.assertEqual(self.ftp.nlst(), ["a"])
+        self.ftp.rename("a", "a")
+        self.assertEqual(download(self.ftp, "a"), b"new")
+        self.refused(self.ftp.rename, "absent", "b")
+
+        self.ftp.mkd("d")
+        self.ftp.mkd("d/empty")
+        self.ftp.mkd("d/deep")
+        upload(self.ftp, "d/deep/f", b"f")
+        self.refused(self.ftp.rename, "d", "d/deep/d")
+        self.refused(self.ftp.rename, "a", "d")
+        self.refused(self.ftp.rename, "d", "a")
+        self.ftp.rename("d", "e")
+        self.assertEqual(self.ftp.nlst(), ["a", "e"])
+        self.assertEqual(self.ftp.nlst("e"), ["deep", "empty"])
+        self.assertEqual(download(self.ftp, "e/deep/f"), b"f")
+
+    def test_directories(self):
+        self.ftp.mkd("d")
+        self.refused(self.ftp.mkd, "d")
+        self.refused(upload, self.ftp, "d", b"")
+        self.refused(self.ftp.delete, "d")
+        upload(self.ftp, "d/only", b"")
+        self.refused(self.ftp.rmd, "d")
+        self.refused(self.ftp.cwd, "d/only")
+        self.ftp.delete("d/only")
+        self.refused(self.ftp.delete, "d/only")
+        self.assertEqual(self.ftp.nlst("d"), [], "a directory must outlive its last file")
+        self.ftp.cwd("d")
+        self.assertEqual(self.ftp.pwd(), f"{self.work}/d")
+        self.ftp.cwd("..")
+        self.ftp.rmd("d")
+        self.refused(self.ftp.cwd, "d")
+        self.refused(self.ftp.rmd, "d")
+        self.refused(self.ftp.rmd, "/")
+
+    def test_homes_overlap_and_confine(self):
+        root, twin, nested = (self.login(name) for name in ("root", "app2", "nested"))
+        self.assertIn("ner", root.nlst("/app/in"), "an empty nested home must be visible")
+        upload(nested, "/note", b"hi")
+        self.assertEqual(download(root, "/app/in/ner/note"), b"hi")
+        self.assertEqual(download(self.ftp, "/in/ner/note"), b"hi")
+        self.assertEqual(download(twin, "/in/ner/note"), b"hi")
+        for escape in ("/../note", "../../../note", "/../../app/in/ner/note"):
+            self.assertIn("550", self.refused(download, nested, escape.replace("note", "x")))
+        upload(nested, "/../../escape", b"")
+        self.assertIn("escape", nested.nlst("/"))
+        self.assertNotIn("escape", root.nlst("/"))
+        nested.delete("/note")
+        nested.delete("/escape")
+        self.assertIn("ner", root.nlst("/app/in"))
+
+    def test_broken_upload_keeps_the_old_file(self):
+        upload(self.ftp, "f", b"old")
+        other = self.login("app")
+        other.voidcmd("TYPE I")
+        data = other.transfercmd(f"STOR {self.work}/f")
+        data.sendall(random.randbytes(9 * MIB))
+        data.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        # Sends a reset. macOS sometimes loses it, and then the transfer timeout has to end it.
+        data.close()
+        with self.assertRaises(ftplib.Error):
+            other.voidresp()
+        self.assertEqual(download(self.ftp, "f"), b"old")
+        self.assertEqual(self.ftp.nlst(), ["f"])
+
+    def test_active_mode(self):
+        self.ftp.set_pasv(False)
+        upload(self.ftp, "f", b"active")
+        self.assertEqual(download(self.ftp, "f"), b"active")
+
+    def test_concurrent_transfers(self):
+        """Every connection is mid-transfer at the same moment, in both directions."""
+        clients = 40
+        half_way = threading.Barrier(clients, timeout=60)
+
+        def run(index):
+            rng = random.Random(index)
+            first, second = rng.randbytes(MIB), rng.randbytes(MIB)
+            path = f"{self.work}/{index}"
+            ftp = self.server.connect("app" if index % 2 else "app2", tls=index % 4 == 0)
+            try:
+                ftp.voidcmd("TYPE I")
+                with ftp.transfercmd(f"STOR {path}") as data:
+                    data.sendall(first)
+                    half_way.wait()
+                    data.sendall(second)
+                    if isinstance(data, ssl.SSLSocket):
+                        data.unwrap()
+                ftp.voidresp()
+                digest = hashlib.sha256()
+                with ftp.transfercmd(f"RETR {path}") as data:
+                    digest.update(data.recv(1))
+                    half_way.wait()
+                    while chunk := data.recv(65536):
+                        digest.update(chunk)
+                ftp.voidresp()
+                return digest.digest() == hashlib.sha256(first + second).digest()
+            finally:
+                ftp.close()
+
+        with concurrent.futures.ThreadPoolExecutor(clients) as pool:
+            self.assertEqual(list(pool.map(run, range(clients))), [True] * clients)
+        self.assertEqual(len(self.ftp.nlst()), clients)
+
+
+class Permissions(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server([
+            {"name": "admin", "home": "/", "access": "full"},
+            {"name": "user", "home": "/u", "access": "read_only", "rules": {
+                "/inbox": ["list", "write"],
+                "/inbox/drafts": "full",
+                "/blind": ["write"],
+                "/hidden": "none",
+                "/hidden/shared": "read_only",
+                "/bin": ["list", "write", "delete"],
+            }},
+        ])  # fmt: skip
+        admin = cls.server.connect("admin")
+        for path in ("pub", "pub/deep", "hidden/secret"):
+            admin.mkd(f"/u/{path}")
+        for path in ("pub/deep/f", "hidden/f", "hidden/shared/f", "inbox/f", "bin/f", "blind/f"):
+            upload(admin, f"/u/{path}", b"data")
+        cls.admin = admin
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.admin.close()
+        cls.server.stop()
+
+    def setUp(self):
+        self.ftp = self.login("user")
+
+    def test_inherited_read_only(self):
+        self.assertEqual(download(self.ftp, "/pub/deep/f"), b"data")
+        self.refused(upload, self.ftp, "/pub/deep/new", b"")
+        self.refused(upload, self.ftp, "/pub/deep/f", b"", "APPE")
+        self.refused(self.ftp.delete, "/pub/deep/f")
+        self.refused(self.ftp.mkd, "/pub/new")
+        self.refused(self.ftp.rmd, "/pub/deep")
+        self.refused(self.ftp.rename, "/pub/deep/f", "/inbox/drafts/f")
+
+    def test_upload_only(self):
+        upload(self.ftp, "/inbox/new", b"x")
+        self.assertIn("new", self.ftp.nlst("/inbox"))
+        self.refused(download, self.ftp, "/inbox/new")
+        self.refused(self.ftp.delete, "/inbox/new")
+        upload(self.ftp, "/inbox/new", b"y", "APPE")
+        self.assertEqual(download(self.admin, "/u/inbox/new"), b"xy")
+
+    def test_nested_rule_adds_rights_back(self):
+        upload(self.ftp, "/inbox/drafts/a", b"x")
+        self.assertEqual(download(self.ftp, "/inbox/drafts/a"), b"x")
+        self.ftp.rename("/inbox/drafts/a", "/inbox/a")
+        self.refused(download, self.ftp, "/inbox/a")
+
+    def test_blind_drop(self):
+        upload(self.ftp, "/blind/new", b"x")
+        self.refused(self.ftp.nlst, "/blind")
+        upload(self.ftp, "/blind/f", b"+", "APPE")
+        self.assertEqual(download(self.admin, "/u/blind/f"), b"data+")
+
+    def test_hidden(self):
+        self.assertEqual(self.ftp.nlst("/hidden"), ["shared"])
+        self.assertEqual(download(self.ftp, "/hidden/shared/f"), b"data")
+        self.ftp.cwd("/hidden")
+        for path in ("/hidden/f", "/hidden/secret/x", "/hidden/absent"):
+            self.refused(self.ftp.size, path)
+            self.refused(download, self.ftp, path)
+            self.refused(upload, self.ftp, path, b"")
+        self.refused(self.ftp.cwd, "/hidden/secret")
+        self.refused(self.ftp.nlst, "/hidden/*")
+
+    def test_rename_cannot_reveal_a_file(self):
+        self.refused(download, self.ftp, "/bin/f")
+        self.refused(self.ftp.rename, "/bin/f", "/inbox/drafts/f")
+        self.admin.mkd("/u/bin/d")
+        upload(self.admin, "/u/bin/d/f", b"data")
+        self.refused(self.ftp.rename, "/bin/d", "/inbox/drafts/d")
+        self.assertEqual(self.ftp.nlst("/bin"), ["d", "f"])
+        self.assertEqual(self.ftp.nlst("/inbox/drafts"), [])
+
+
+class Security(TestCase):
+    ACCOUNTS = [{"name": "app", "home": "/", "access": "full"}]
+
+    def start(self, **kwargs):
+        server = Server(self.ACCOUNTS, **kwargs)
+        self.addCleanup(server.stop)
+        return server
+
+    def test_tls_required_by_default_ip_range(self):
+        server = self.start(ip_ranges=[])
+        self.refused(server.connect, "app")
+        ftp = self.login("app", server, tls=True)
+        data = random.randbytes(3 * MIB)
+        upload(ftp, "f", data)
+        self.assertTrue(download(ftp, "f") == data)
+
+    def test_tls_required_by_port(self):
+        server = self.start(security="starttls_required", tls={"require_session_reuse": True})
+        self.refused(server.connect, "app")
+        clear_data = self.login("app", server, tls=True)
+        clear_data.prot_c()
+        with self.assertRaises(ftplib.Error):
+            clear_data.nlst()
+        # curl resumes the TLS session for data connections; Python's client does not.
+        url = f"ftp://localhost:{server.port}/dir/f"
+        curl = ["curl", "-sS", "--ssl-reqd", "--cacert", server.cert, "-u", f"app:{PASSWORD}"]
+        subprocess.run([*curl, "--ftp-create-dirs", "-T", "-", url], input=b"hi", check=True)
+        result = subprocess.run([*curl, url], capture_output=True, check=True)
+        self.assertEqual(result.stdout, b"hi")
+        with self.assertRaises(ftplib.Error):
+            self.login("app", server, tls=True).nlst()
+
+    def test_auto_ban(self):
+        ban = {"enabled": True, "max_failed_logins": 3, "minutes": 5}
+        server = self.start(auto_ban=ban)
+        server.connect("app").close()
+        for name in ("app", "stranger", "app"):
+            self.refused(server.connect, name, password="wrong")
+        self.refused(server.connect, "app")
+
+    def test_stalled_transfers_end(self):
+        server = self.start(transfer_timeout_seconds=1)
+        upload(self.login("app", server), "big", bytes(32 * MIB))
+        silent, deaf = self.login("app", server), self.login("app", server)
+        for ftp in (silent, deaf):
+            ftp.voidcmd("TYPE I")
+        sending = silent.transfercmd("STOR partial")
+        sending.sendall(b"data")
+        receiving = deaf.transfercmd("RETR big")
+        for ftp, data in ((silent, sending), (deaf, receiving)):
+            with data, self.assertRaisesRegex(ftplib.Error, "^426"):
+                ftp.sock.settimeout(20)
+                ftp.voidresp()
+        self.assertEqual(self.login("app", server).nlst(), ["big"])
+
+    def test_check_command(self):
+        server = self.start()
+        result = binary("--config", str(server.config), "check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads(server.config.read_text())
+        config["tls"]["certificate_file"] = "/absent.pem"
+        server.config.write_text(json.dumps(config))
+        self.assertNotEqual(binary("--config", str(server.config), "check").returncode, 0)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--binary", default=OPTIONS.binary)
+    parser.add_argument("--storage", choices=["local", "s3"], default="local")
+    OPTIONS, rest = parser.parse_known_args()
+    unittest.main(argv=[sys.argv[0], *rest])

@@ -1,0 +1,60 @@
+# Builds the static release binaries and runs the end-to-end tests against each of them.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  GARAGE_VERSION: v2.6.0
+
+jobs:
+  binary:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            garage_sha256: c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            garage_sha256: 529903efab83da4a0284e66891edcec6491af26e2dacca148f860245d39e7ff4
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      GARAGE_SHA256: ${{ matrix.garage_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --release --target "$TARGET"
+
+      - name: Install Garage
+        run: |
+          curl -fsSL --retry 3 -o garage "https://garagehq.deuxfleurs.fr/_releases/$GARAGE_VERSION/$TARGET/garage"
+          echo "$GARAGE_SHA256  garage" | sha256sum --check
+          sudo install -m 755 garage /usr/local/bin/garage
+      - name: End-to-end tests, local storage
+        run: python3 tests/e2e.py --binary "target/$TARGET/release/ftpserver"
+      - name: End-to-end tests, S3
+        run: scripts/with-garage.sh python3 tests/e2e.py --binary "target/$TARGET/release/ftpserver" --storage s3
+
+      - name: Package
+        run: |
+          name="ftpserver-$TARGET"
+          mkdir "$name"
+          cp "target/$TARGET/release/ftpserver" ftpserver.example.yaml deploy/ftpserver.service LICENSE README.md "$name"
+          tar -czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ftpserver-${{ matrix.arch }}
+          path: ftpserver-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7

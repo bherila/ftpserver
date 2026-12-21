@@ -1,0 +1,117 @@
+# Access control
+
+A login must pass each of these in turn. A client is told only that the login failed; the log
+gives the reason.
+
+1. The address is not banned.
+2. The address range allows it, over this kind of connection.
+3. The account exists, is active, and the password is right.
+4. The address is in the account's `allowed_ips`, if it has any.
+
+## Address ranges
+
+The most specific matching range decides, whatever the order in the file: `10.0.0.5` beats
+`10.0.0.0/8`, which beats `0.0.0.0/0`.
+
+- With no `ip_ranges`, every address may log in and TLS is required.
+- With any `ip_ranges`, an address in none of them is refused.
+- An IPv4 client on an IPv6 listener is treated as its IPv4 address.
+
+Plain FTP sends the password and files unencrypted. Allow it only for the specific addresses that
+need it, and give the accounts that use it an `allowed_ips` list, so that a password seen on the
+network is not usable from elsewhere:
+
+```yaml
+ip_ranges:
+  - name: Internet
+    addresses: [0.0.0.0/0, "::/0"]
+  - name: Legacy application
+    addresses: [198.51.100.10]
+    require_tls: false
+```
+
+A range that requires TLS refuses the login, but a client that tries anyway has already sent its
+password in the clear. Only `starttls_required` refuses before the password is sent.
+
+## Passwords and bans
+
+- Passwords are stored as Argon2 hashes and are never logged.
+- Unknown accounts take as long to refuse as wrong passwords.
+- At most two passwords are checked at a time, which bounds the memory an attack can use.
+- After `max_failed_logins` failures in a row, the address is refused, even with the right
+  password, until `minutes` have passed. Bans are kept in memory per port, and end on restart.
+
+## Home directories
+
+`home` is the storage directory that an account sees as `/`. An account must not be able to reach
+anything outside it: `..` stops at the home.
+
+Homes can be separate, shared or nested in any combination:
+
+| Account | Home | Sees `/clients/acme/inbox/a.txt` as |
+|---|---|---|
+| `admin` | `/` | `/clients/acme/inbox/a.txt` |
+| `acme` | `/clients/acme` | `/inbox/a.txt` |
+| `legacy-app` | `/clients/acme/inbox` | `/a.txt` |
+
+- All accounts see the same files. A change by one is visible to the others at once.
+- Rights belong to an account, not to a directory. A rule on `acme` does not limit `admin`.
+- Homes are created at startup, so they appear to accounts above them even while empty.
+- An account can always log in to its home, even if another account deleted the directory.
+
+## Rights
+
+| Right | Allows |
+|---|---|
+| `list` | Seeing what a directory contains |
+| `read` | Downloading |
+| `write` | Uploading, replacing and appending to files, and creating directories |
+| `delete` | Deleting files and empty directories, and moving things away |
+
+`access` and each rule take a list of rights, or a name for a common set:
+
+| Name | Rights |
+|---|---|
+| `none` | none |
+| `read_only` | `list`, `read` |
+| `full` | `list`, `read`, `write`, `delete` |
+
+`write` includes replacing an existing file. There is no right for creating only.
+
+## Inheritance
+
+`access` applies to the home and everything below it. A rule applies to its directory and
+everything below that. The nearest rule at or above a path decides, and **replaces** what would
+have been inherited; rights are not added together.
+
+```yaml
+home: /clients/acme
+access: read_only
+rules:
+  /inbox: [list, write]
+  /inbox/drafts: full
+  /internal: none
+  /internal/shared: read_only
+```
+
+| Path | Rights | From |
+|---|---|---|
+| `/reports/2026/q1.pdf` | `list`, `read` | `access` |
+| `/inbox/new/file` | `list`, `write` | `/inbox` |
+| `/inbox/drafts/file` | all | `/inbox/drafts` |
+| `/internal/file` | none | `/internal` |
+| `/internal/shared/file` | `list`, `read` | `/internal/shared` |
+
+- Rule paths are relative to the home, name directories, and are case-sensitive.
+- Something an account has no rights to does not appear in listings, and is reported as not found.
+- A directory without rights stays passable if a rule below it grants some. Here `/internal` lists
+  only `shared`.
+- Directories named in rules that grant something are created at startup.
+
+## Moving files
+
+Renaming needs `delete` at the old path and `write` at the new one. It must not reveal anything: a
+file the account cannot `read` cannot be moved to where it could.
+
+For a directory, this is checked for everything inside it before anything is moved. If one item is
+refused, nothing changes.

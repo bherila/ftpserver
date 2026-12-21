@@ -1,0 +1,87 @@
+# Copy to ftpserver.yaml, then check it with: ftpserver --config ftpserver.yaml check
+
+welcome_message: FTP server ready
+
+# security: none               plain FTP only
+#           starttls_optional  plain FTP, or FTPS when the client asks for it (AUTH TLS)
+#           starttls_required  explicit FTPS only (the default)
+ports:
+  - port: 21
+    security: starttls_optional
+
+tls:
+  certificate_file: /etc/ftpserver/fullchain.pem
+  private_key_file: /etc/ftpserver/privkey.pem
+  # Safer when true, but many older FTPS clients cannot do it.
+  require_session_reuse: false
+
+passive:
+  # The server's public IPv4 address or DNS name. Needed on a cloud VM or behind NAT.
+  host: 203.0.113.20
+  # Open these in the firewall as well as port 21.
+  ports: 50000-50100
+
+# Set to true only if the client insists on active mode (PORT).
+active_mode: false
+
+# The most specific range that contains the client applies. Clients in no range are refused.
+# Leaving ip_ranges out allows every address, with TLS required.
+ip_ranges:
+  - name: Internet
+    addresses: [0.0.0.0/0, "::/0"]
+    require_tls: true
+  - name: Legacy application
+    addresses: [198.51.100.10]
+    require_tls: false # Plain FTP sends the password and files unencrypted.
+
+# Blocks an address after repeated failed logins.
+auto_ban:
+  enabled: true
+  max_failed_logins: 5
+  minutes: 15
+
+# A directory owned by the user that runs the server. It must already exist.
+storage:
+  type: local
+  path: /var/lib/ftpserver
+
+# Or any S3-compatible service instead. ${NAME} is read from that environment variable.
+#   Garage:        endpoint http://127.0.0.1:3900, region garage (s3_region in garage.toml)
+#   Cloudflare R2: endpoint https://<account id>.r2.cloudflarestorage.com, region auto
+#
+# storage:
+#   type: s3
+#   endpoint: http://127.0.0.1:3900
+#   region: garage
+#   bucket: ftp
+#   access_key_id: ${S3_ACCESS_KEY_ID}
+#   secret_access_key: ${S3_SECRET_ACCESS_KEY}
+
+# home     The storage directory the account sees as "/". Homes can be shared or nested.
+# access   Rights on the home, inherited by everything below it:
+#            none | read_only | full | a list of: list, read, write, delete
+# rules    Rights for directories below the home. The nearest rule replaces what is inherited.
+#
+# Create password hashes with: ftpserver hash-password
+# The example hashes below are for the password "change-me".
+accounts:
+  - name: admin
+    password_hash: "$argon2id$v=19$m=19456,t=2,p=1$mN+SHabAFFDe8keSXw9RGg$8FKFRX/p+YrqPToC4eflYFenBjswCaI1PJZYX9M0YtM"
+    home: /
+    access: full
+
+  - name: acme
+    password_hash: "$argon2id$v=19$m=19456,t=2,p=1$mN+SHabAFFDe8keSXw9RGg$8FKFRX/p+YrqPToC4eflYFenBjswCaI1PJZYX9M0YtM"
+    home: /clients/acme # inside admin's home
+    access: read_only
+    rules:
+      /inbox: [list, write] # can upload, but not download or delete
+      /inbox/drafts: full
+      /internal: none # hidden
+      /internal/shared: read_only # reachable even though its parent is hidden
+
+  - name: legacy-app
+    password_hash: "$argon2id$v=19$m=19456,t=2,p=1$mN+SHabAFFDe8keSXw9RGg$8FKFRX/p+YrqPToC4eflYFenBjswCaI1PJZYX9M0YtM"
+    home: /clients/acme/inbox # inside acme's home
+    access: full
+    allowed_ips: [198.51.100.10]
