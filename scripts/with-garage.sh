@@ -5,6 +5,7 @@ set -euo pipefail
 
 dir=$(mktemp -d)
 garage_pid=
+# shellcheck disable=SC2317,SC2329 # called by the trap
 cleanup() {
   [[ -z $garage_pid ]] || { kill "$garage_pid" && wait "$garage_pid"; } 2>/dev/null || true
   rm -rf "$dir"
