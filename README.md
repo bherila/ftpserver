@@ -14,12 +14,14 @@ It does not do SFTP, which is a different protocol that runs over SSH.
 
 ## Quick start
 
+Download a Linux binary from the [releases](https://github.com/bherila/ftpserver/releases), or
+build one with `cargo build --release`. Then:
+
 ```sh
-cargo build --release
 cp ftpserver.example.yaml ftpserver.yaml       # then edit it
-./target/release/ftpserver hash-password       # for each account
-./target/release/ftpserver check
-./target/release/ftpserver
+./ftpserver hash-password                      # for each account
+./ftpserver check
+./ftpserver
 ```
 
 A minimal configuration, with TLS required for everyone:
@@ -46,6 +48,8 @@ accounts:
 
 The full specification is in [docs](docs/README.md). To install on a server, see
 [Operations](docs/operations.md).
+
+Contributors and coding agents should read [AGENTS.md](AGENTS.md).
 
 ## License
 
