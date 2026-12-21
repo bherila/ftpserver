@@ -30,9 +30,11 @@ ip_ranges:
   - name: Internet
     addresses: [0.0.0.0/0, "::/0"]
     require_tls: true
-  - name: Legacy application
+  - name: Phone system
     addresses: [198.51.100.10]
-    require_tls: false # Plain FTP sends the password and files unencrypted.
+    # Permits plain FTP, for accounts that also have require_tls: false. The password and files
+    # are then sent unencrypted.
+    require_tls: false
 
 # Blocks an address after repeated failed logins.
 auto_ban:
@@ -80,8 +82,10 @@ accounts:
       /internal: none # hidden
       /internal/shared: read_only # reachable even though its parent is hidden
 
-  - name: legacy-app
+  # A device that can only do plain FTP, such as a phone system that uploads voicemail.
+  - name: phone-system
     password_hash: "$argon2id$v=19$m=19456,t=2,p=1$mN+SHabAFFDe8keSXw9RGg$8FKFRX/p+YrqPToC4eflYFenBjswCaI1PJZYX9M0YtM"
     home: /clients/acme/inbox # inside acme's home
-    access: full
+    access: [list, write]
+    require_tls: false # also needs an ip_ranges entry that permits plain FTP
     allowed_ips: [198.51.100.10]
