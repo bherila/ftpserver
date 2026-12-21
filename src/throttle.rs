@@ -11,9 +11,9 @@ use std::{
     hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::{sync::OwnedMutexGuard, time::Instant};
 
 /// Logins that one address may have waiting. A client can send passwords without waiting for the
 /// answers, so without a limit it could pile up any number of them.
@@ -183,14 +183,16 @@ mod tests {
         throttle.turn(ip.parse().unwrap()).await.is_none()
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bans_one_address_until_the_time_is_up() {
-        let throttle = throttle(2, Duration::from_millis(200));
+        let throttle = throttle(2, Duration::from_secs(60));
         assert!(!fail(&throttle, "192.0.2.1").await);
         assert!(fail(&throttle, "::ffff:192.0.2.1").await);
         assert!(refused(&throttle, "192.0.2.1").await);
         assert!(!refused(&throttle, "192.0.2.2").await);
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(refused(&throttle, "192.0.2.1").await);
+        tokio::time::advance(Duration::from_secs(2)).await;
         assert!(!fail(&throttle, "192.0.2.1").await);
     }
 
