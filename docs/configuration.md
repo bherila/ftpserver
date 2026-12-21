@@ -86,7 +86,7 @@ See [Access control](access-control.md#address-ranges) for how a range is chosen
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | |
-| `max_failed_logins` | `5` | Failures in a row from one address |
+| `max_failed_logins` | `5` | Failures from one address, not counting those before a successful login to the same account |
 | `minutes` | `15` | How long the address stays blocked after its last failure. Logins refused during a ban do not extend it |
 
 ## `storage`

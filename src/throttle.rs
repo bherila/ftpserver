@@ -7,6 +7,7 @@
 use crate::config::AutoBan;
 use std::{
     collections::HashMap,
+    hash::{BuildHasher, RandomState},
     net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -22,7 +23,8 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 struct Address {
     /// Held during a check. Clones of the `Arc` count the logins in progress or waiting.
     turn: Arc<tokio::sync::Mutex<()>>,
-    failures: u32,
+    /// The account of each failure, as a hash because a client can send names of any length.
+    failures: Vec<u64>,
     last_failure: Option<Instant>,
 }
 
@@ -35,6 +37,7 @@ pub struct Throttle {
     /// Zero turns bans off.
     max_failures: u32,
     ban: Duration,
+    names: RandomState,
     state: Mutex<State>,
 }
 
@@ -53,7 +56,8 @@ impl Throttle {
             } else {
                 0
             },
-            ban: Duration::from_secs(config.minutes * 60),
+            ban: Duration::from_secs(config.minutes.saturating_mul(60)),
+            names: RandomState::new(),
             state: Mutex::new(State {
                 addresses: HashMap::new(),
                 pruned: Instant::now(),
@@ -96,31 +100,39 @@ impl Throttle {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn recent_failures(&self, entry: &Address) -> u32 {
+    fn recent_failures(&self, entry: &Address) -> usize {
         match entry.last_failure {
-            Some(at) if at.elapsed() < self.ban => entry.failures,
+            Some(at) if at.elapsed() < self.ban => entry.failures.len(),
             _ => 0,
         }
     }
 
     fn banned(&self, entry: &Address) -> bool {
-        self.max_failures > 0 && self.recent_failures(entry) >= self.max_failures
+        self.max_failures > 0 && self.recent_failures(entry) >= self.max_failures as usize
     }
 }
 
 impl Turn<'_> {
-    pub fn succeeded(self) {
+    /// Forgets the failures of this account only. Otherwise a client with one working account could
+    /// guess at the others for ever, by logging in to its own before each ban.
+    pub fn succeeded(self, account: &str) {
+        let account = self.throttle.names.hash_one(account);
         let mut state = self.throttle.state();
         let entry = state.addresses.entry(self.address).or_default();
-        entry.failures = 0;
-        entry.last_failure = None;
+        entry.failures.retain(|failed| *failed != account);
     }
 
     /// Returns whether the address is now banned.
-    pub fn failed(self) -> bool {
+    pub fn failed(self, account: &str) -> bool {
+        if self.throttle.max_failures == 0 {
+            return false;
+        }
         let mut state = self.throttle.state();
         let entry = state.addresses.entry(self.address).or_default();
-        entry.failures = self.throttle.recent_failures(entry).saturating_add(1);
+        if self.throttle.recent_failures(entry) == 0 {
+            entry.failures.clear();
+        }
+        entry.failures.push(self.throttle.names.hash_one(account));
         entry.last_failure = Some(Instant::now());
         self.throttle.banned(entry)
     }
@@ -146,7 +158,11 @@ mod tests {
     }
 
     async fn fail(throttle: &Throttle, ip: &str) -> bool {
-        throttle.turn(ip.parse().unwrap()).await.unwrap().failed()
+        throttle
+            .turn(ip.parse().unwrap())
+            .await
+            .unwrap()
+            .failed("app")
     }
 
     async fn refused(throttle: &Throttle, ip: &str) -> bool {
@@ -169,8 +185,12 @@ mod tests {
         let throttle = throttle(2, Duration::from_secs(60));
         assert!(!fail(&throttle, "192.0.2.1").await);
         let turn = throttle.turn("192.0.2.1".parse().unwrap()).await;
-        turn.unwrap().succeeded();
+        turn.unwrap().succeeded("app");
         assert!(!fail(&throttle, "192.0.2.1").await);
+        // Another account's success does not.
+        let turn = throttle.turn("192.0.2.1".parse().unwrap()).await;
+        turn.unwrap().succeeded("other");
+        assert!(fail(&throttle, "192.0.2.1").await);
     }
 
     #[tokio::test]
@@ -198,7 +218,7 @@ mod tests {
                     MAX_WAITING + 1
                 );
                 drop(entries);
-                assert!(first.failed());
+                assert!(first.failed("app"));
             },
             waiting
         );

@@ -53,9 +53,10 @@ password in the clear. Only `starttls_required` refuses before the password is s
 - At most two passwords are checked at a time, which bounds the memory an attack can use, and only
   one per client address, so a single client cannot hold up everyone else's logins.
 - An address can have 100 logins waiting. More are refused at once.
-- After `max_failed_logins` failures in a row, the address is refused, even with the right
-  password, until `minutes` have passed without another failure. The password is not checked, so
-  the refusal does not reveal whether it was right.
+- After `max_failed_logins` failures, the address is refused, even with the right password, until
+  `minutes` have passed without another failure. The password is not checked, so the refusal does
+  not reveal whether it was right.
+- A successful login clears the address's failures for that account, but not for other accounts.
 - An IPv6 `/64` network counts as one address.
 - Bans apply to all ports, are kept in memory, and end on restart. The log records the start of a
   ban, but not the attempts refused during it.

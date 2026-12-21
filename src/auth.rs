@@ -148,11 +148,11 @@ impl Authenticator for Accounts {
         };
         let result = self.check(username, creds, ip, encrypted).await;
         match result {
-            Ok(_) => turn.succeeded(),
+            Ok(_) => turn.succeeded(username),
             // Counts every refusal, even with the right password: a client that is never banned
             // would otherwise learn that the password was right.
             Err(_) => {
-                if turn.failed() {
+                if turn.failed(username) {
                     warn!(%ip, "address banned after repeated failed logins");
                 }
             }
