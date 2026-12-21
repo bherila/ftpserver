@@ -73,6 +73,6 @@ state.
 | Symptom | Likely cause |
 |---|---|
 | Login works, but listing hangs | `passive.host` is not the public address, or the passive ports are closed |
-| `530` with the right password | The address needs TLS, is not allowed, or is banned. The log says which |
+| `530` with the right password | The address needs TLS, is not allowed, or is banned. The log says which; for a ban, look for the earlier `address banned` line |
 | FTPS login works, but transfers fail | The client cannot resume TLS sessions. Set `require_session_reuse: false` |
 | FTPS never connects | The client uses implicit FTPS, or only TLS 1.0 or 1.1 |

@@ -18,7 +18,8 @@ use unftp_core::auth::{
 };
 
 /// Each check needs about 19 MiB, so this bounds what a password-guessing flood can use. An
-/// address has only one check at a time, so a single client cannot take every place.
+/// address has only one check at a time, so a single client cannot take every place. Many
+/// addresses together can still make other logins wait.
 const CONCURRENT_PASSWORD_CHECKS: usize = 2;
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -152,8 +153,8 @@ impl Authenticator for Accounts {
             // Counts every refusal, even with the right password: a client that is never banned
             // would otherwise learn that the password was right.
             Err(_) => {
-                if turn.failed(username) {
-                    warn!(%ip, "address banned after repeated failed logins");
+                if let Some(banned) = turn.failed(username) {
+                    warn!(%ip, %banned, "address banned after repeated failed logins");
                 }
             }
         }

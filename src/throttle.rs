@@ -5,6 +5,7 @@
 //! wrong ones by how long the refusal took. Here a banned client is refused before any check.
 
 use crate::config::AutoBan;
+use ipnet::IpNet;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
@@ -131,10 +132,10 @@ impl Turn<'_> {
         entry.failures.retain(|failed| *failed != account);
     }
 
-    /// Returns whether the address is now banned.
-    pub fn failed(self, account: &str) -> bool {
+    /// Returns the addresses that are now banned, if any.
+    pub fn failed(self, account: &str) -> Option<IpNet> {
         if self.throttle.max_failures == 0 {
-            return false;
+            return None;
         }
         let mut state = self.throttle.state();
         let entry = state.addresses.entry(self.address).or_default();
@@ -143,7 +144,10 @@ impl Turn<'_> {
         }
         entry.failures.push(self.throttle.names.hash_one(account));
         entry.last_failure = Some(Instant::now());
-        self.throttle.banned(entry)
+        let prefix = if self.address.is_ipv6() { 64 } else { 32 };
+        self.throttle
+            .banned(entry)
+            .then(|| IpNet::new_assert(self.address, prefix))
     }
 }
 
@@ -172,6 +176,7 @@ mod tests {
             .await
             .unwrap()
             .failed("app")
+            .is_some()
     }
 
     async fn refused(throttle: &Throttle, ip: &str) -> bool {
@@ -205,7 +210,9 @@ mod tests {
     #[tokio::test]
     async fn an_ipv6_network_counts_as_one_address() {
         let throttle = throttle(1, Duration::from_secs(60));
-        assert!(fail(&throttle, "2001:db8::1").await);
+        let turn = throttle.turn("2001:db8::1".parse().unwrap()).await;
+        let banned = turn.unwrap().failed("app").unwrap();
+        assert_eq!(banned.to_string(), "2001:db8::/64");
         assert!(refused(&throttle, "2001:db8::ffff:0:0:2").await);
         assert!(!refused(&throttle, "2001:db8:0:1::1").await);
     }
@@ -227,7 +234,7 @@ mod tests {
                     MAX_WAITING + 1
                 );
                 drop(entries);
-                assert!(first.failed("app"));
+                assert!(first.failed("app").is_some());
             },
             waiting
         );
@@ -246,7 +253,7 @@ mod tests {
         assert!(refused(&throttle, "10.0.0.1").await);
         assert!(!refused(&throttle, "192.0.2.2").await);
         assert_eq!(throttle.state().addresses.len(), 2);
-        assert!(busy.failed("app"));
+        assert!(busy.failed("app").is_some());
         assert!(refused(&throttle, "192.0.2.1").await);
     }
 
