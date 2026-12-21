@@ -88,7 +88,7 @@ class Server:
             "auto_ban": {"enabled": False},
             "storage": storage,
             "accounts": [
-                {"password_hash": self.password_hash, **a, "home": f"/{self.prefix}{a['home']}"}
+                {"password_hash": self.password_hash, "require_tls": False, **a, "home": f"/{self.prefix}{a['home']}"}
                 for a in accounts
             ],
         }
@@ -438,6 +438,14 @@ class Security(TestCase):
         data = random.randbytes(3 * MIB)
         upload(ftp, "f", data)
         self.assertTrue(download(ftp, "f") == data)
+
+    def test_tls_required_by_account(self):
+        accounts = [*self.ACCOUNTS, {**self.ACCOUNTS[0], "name": "modern", "require_tls": True}]
+        server = Server(accounts)
+        self.addCleanup(server.stop)
+        upload(self.login("app", server), "f", b"plain")
+        self.refused(server.connect, "modern")
+        self.assertEqual(download(self.login("modern", server, tls=True), "f"), b"plain")
 
     def test_tls_required_by_port(self):
         server = self.start(security="starttls_required", tls={"require_session_reuse": True})

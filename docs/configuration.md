@@ -46,7 +46,7 @@ loads the certificate and lists the storage.
 | `starttls_required` | No | Yes, for control and data connections |
 
 `ip_ranges` applies as well: a port that offers plain FTP still refuses a plain login from an
-address whose range requires TLS.
+address whose range requires TLS, or to an account that does.
 
 ## `tls`
 
@@ -77,7 +77,7 @@ machines. Otherwise logins work but listings and transfers hang.
 | `name` | required | Label for the reader |
 | `addresses` | required | IP addresses and CIDR blocks |
 | `allow` | `true` | Whether these addresses may log in |
-| `require_tls` | `true` | Whether they must use FTPS |
+| `require_tls` | `true` | Whether they must use FTPS. If `false`, accounts can still require it |
 
 See [Access control](access-control.md#address-ranges) for how a range is chosen.
 
@@ -118,6 +118,7 @@ variable is an error.
 | `name` | required | Login name. Unique and case-sensitive |
 | `password_hash` | required | From `ftpserver hash-password` (Argon2) |
 | `active` | `true` | `false` refuses logins but keeps the settings |
+| `require_tls` | `true` | `false` permits plain FTP, where `ip_ranges` permits it too |
 | `home` | required | Storage directory that the account sees as `/` |
 | `access` | required | Rights on the home and everything below it |
 | `rules` | none | Rights for directories below the home |

@@ -46,6 +46,7 @@ struct Login {
     user: User,
     password_hash: String,
     active: bool,
+    require_tls: bool,
     allowed_ips: Vec<IpNet>,
 }
 
@@ -83,6 +84,7 @@ impl Accounts {
                     },
                     password_hash: account.password_hash.clone(),
                     active: account.active,
+                    require_tls: account.require_tls,
                     allowed_ips: account.allowed_ips.clone(),
                 },
             );
@@ -155,6 +157,10 @@ impl Authenticator for Accounts {
                     warn!(user = ?username, %ip, "login refused by the account's allowed_ips");
                     return Err(AuthenticationError::IpDisallowed);
                 }
+                if login.require_tls && !encrypted {
+                    warn!(user = ?username, %ip, "login refused: the account requires TLS");
+                    return Err(AuthenticationError::new("TLS required"));
+                }
                 Ok(Principal {
                     username: username.to_string(),
                 })
@@ -217,7 +223,8 @@ mod tests {
 ip_ranges: {ranges}
 storage: {{type: local, path: /srv/ftp}}
 accounts:
-  - {{name: on, password_hash: '{hash}', home: /, access: full, allowed_ips: {allowed_ips}}}
+  - {{name: on, password_hash: '{hash}', home: /, access: full, require_tls: false, allowed_ips: {allowed_ips}}}
+  - {{name: tls, password_hash: '{hash}', home: /, access: full}}
   - {{name: off, password_hash: '{hash}', home: /, access: full, active: false}}
 "
         ))
@@ -263,6 +270,8 @@ accounts:
         assert!(login(&accounts, "on", "right", "192.0.2.1", false).await);
         assert!(!login(&accounts, "on", "right", "192.0.2.2", false).await);
         assert!(!login(&accounts, "on", "wrong", "192.0.2.1", false).await);
+        assert!(!login(&accounts, "tls", "right", "192.0.2.1", false).await);
+        assert!(login(&accounts, "tls", "right", "192.0.2.1", true).await);
         assert!(!login(&accounts, "off", "right", "192.0.2.1", false).await);
         assert!(!login(&accounts, "nobody", "decoy", "192.0.2.1", false).await);
     }

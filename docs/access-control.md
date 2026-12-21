@@ -7,6 +7,7 @@ gives the reason.
 2. The address range allows it, over this kind of connection.
 3. The account exists, is active, and the password is right.
 4. The address is in the account's `allowed_ips`, if it has any.
+5. The connection uses TLS, unless the account has `require_tls: false`.
 
 ## Address ranges
 
@@ -17,20 +18,32 @@ The most specific matching range decides, whatever the order in the file: `10.0.
 - With any `ip_ranges`, an address in none of them is refused.
 - An IPv4 client on an IPv6 listener is treated as its IPv4 address.
 
-Plain FTP sends the password and files unencrypted. Allow it only for the specific addresses that
-need it, and give the accounts that use it an `allowed_ips` list, so that a password seen on the
-network is not usable from elsewhere:
+## Plain FTP
+
+Plain FTP sends the password and files unencrypted. It works only if the address range **and** the
+account both have `require_tls: false`, so allowing it for one old device does not allow it for
+other accounts at the same address. Give such an account an `allowed_ips` list as well, so that a
+password seen on the network is not usable from elsewhere, and only the rights it needs:
 
 ```yaml
 ip_ranges:
   - name: Internet
     addresses: [0.0.0.0/0, "::/0"]
-  - name: Legacy application
+  - name: Phone system
     addresses: [198.51.100.10]
     require_tls: false
+accounts:
+  - name: phone-system
+    password_hash: "$argon2id$..."
+    home: /voicemail
+    access: [list, write]
+    require_tls: false
+    allowed_ips: [198.51.100.10]
 ```
 
-A range that requires TLS refuses the login, but a client that tries anyway has already sent its
+Other clients can use FTPS on the same port, with `security: starttls_optional`.
+
+A range or account that requires TLS refuses the login, but a client that tries anyway has already sent its
 password in the clear. Only `starttls_required` refuses before the password is sent.
 
 ## Passwords and bans
@@ -52,7 +65,7 @@ Homes can be separate, shared or nested in any combination:
 |---|---|---|
 | `admin` | `/` | `/clients/acme/inbox/a.txt` |
 | `acme` | `/clients/acme` | `/inbox/a.txt` |
-| `legacy-app` | `/clients/acme/inbox` | `/a.txt` |
+| `phone-system` | `/clients/acme/inbox` | `/a.txt` |
 
 - All accounts see the same files. A change by one is visible to the others at once.
 - Rights belong to an account, not to a directory. A rule on `acme` does not limit `admin`.

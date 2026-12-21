@@ -191,6 +191,9 @@ pub struct Account {
     pub password_hash: String,
     #[serde(default = "yes")]
     pub active: bool,
+    /// Refuse plain FTP logins to this account, even where `ip_ranges` permits them.
+    #[serde(default = "yes")]
+    pub require_tls: bool,
     /// Directory in the storage that this account sees as `/`. Homes may be shared or nested.
     pub home: String,
     /// Rights on the home directory, inherited by everything below it.
@@ -255,9 +258,10 @@ impl Config {
         Ok(config)
     }
 
-    /// Whether some client address may log in without TLS.
-    pub fn allows_plaintext(&self) -> bool {
+    /// Whether some account can log in without TLS from some address.
+    fn allows_plaintext(&self) -> bool {
         self.ip_ranges.iter().any(|r| r.allow && !r.require_tls)
+            && self.accounts.iter().any(|a| !a.require_tls)
     }
 
     fn validate(&self) -> Result<()> {
@@ -281,7 +285,7 @@ impl Config {
             );
             ensure!(
                 port.security != Security::None || self.allows_plaintext(),
-                "port {}: without TLS nobody could log in; add an ip_ranges entry with require_tls: false",
+                "port {}: without TLS nobody could log in; set require_tls: false on an ip_ranges entry and on an account",
                 port.port
             );
             ensure!(
@@ -432,7 +436,9 @@ mod tests {
             "home: /, access: full",
         ));
         assert!(locked_out.contains("require_tls: false"), "{locked_out}");
-        config(PLAIN, "home: /, access: full").unwrap();
+        // Both the address and the account have to permit it.
+        assert!(config(PLAIN, "home: /, access: full").is_err());
+        config(PLAIN, "home: /, access: full, require_tls: false").unwrap();
     }
 
     #[test]
@@ -443,13 +449,16 @@ mod tests {
             "home: /, access: full, rules: {/x/../y: none}",
             "home: /, access: full, rules: {/x: none, x/: full}",
         ] {
-            assert!(config(PLAIN, account).is_err(), "{account}");
+            let message = error(config(PLAIN, &format!("{account}, require_tls: false")));
+            assert!(message.contains("account 'a'"), "{message}");
         }
     }
 
     #[test]
     fn rejects_unknown_keys_and_missing_access() {
-        assert!(config(PLAIN, "home: /, access: full, acces: none").is_err());
-        assert!(config(PLAIN, "home: /").is_err());
+        let unknown = error(config(PLAIN, "home: /, access: full, acces: none"));
+        assert!(unknown.contains("acces"), "{unknown}");
+        let missing = error(config(PLAIN, "home: /, require_tls: false"));
+        assert!(missing.contains("access"), "{missing}");
     }
 }
