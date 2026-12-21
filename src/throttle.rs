@@ -17,6 +17,8 @@ use tokio::sync::OwnedMutexGuard;
 /// Logins that one address may have waiting. A client can send passwords without waiting for the
 /// answers, so without a limit it could pile up any number of them.
 const MAX_WAITING: usize = 100;
+/// Addresses to remember, which takes tens of megabytes at most.
+const MAX_ADDRESSES: usize = 100_000;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -75,6 +77,13 @@ impl Throttle {
                 state.addresses.retain(|_, entry| {
                     Arc::strong_count(&entry.turn) > 1 || self.recent_failures(entry) > 0
                 });
+            }
+            // Forgets everyone, since refusing new addresses would lock out real clients. Whoever
+            // has this many addresses gains nothing from it: each already has its own guesses.
+            if state.addresses.len() >= MAX_ADDRESSES && !state.addresses.contains_key(&address) {
+                state
+                    .addresses
+                    .retain(|_, entry| Arc::strong_count(&entry.turn) > 1);
             }
             let entry = state.addresses.entry(address).or_default();
             if self.banned(entry) || Arc::strong_count(&entry.turn) > MAX_WAITING {
@@ -223,6 +232,22 @@ mod tests {
             waiting
         );
         assert!(turns.iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn a_full_table_keeps_only_logins_in_progress() {
+        let throttle = throttle(1, Duration::from_secs(60));
+        let busy = throttle.turn("192.0.2.1".parse().unwrap()).await.unwrap();
+        for n in 1..MAX_ADDRESSES as u32 {
+            let ip = std::net::Ipv4Addr::from_bits(0x0a00_0000 + n);
+            throttle.turn(ip.into()).await.unwrap().failed("app");
+        }
+        assert_eq!(throttle.state().addresses.len(), MAX_ADDRESSES);
+        assert!(refused(&throttle, "10.0.0.1").await);
+        assert!(!refused(&throttle, "192.0.2.2").await);
+        assert_eq!(throttle.state().addresses.len(), 2);
+        assert!(busy.failed("app"));
+        assert!(refused(&throttle, "192.0.2.1").await);
     }
 
     #[tokio::test]

@@ -58,8 +58,9 @@ password in the clear. Only `starttls_required` refuses before the password is s
   not reveal whether it was right.
 - A successful login clears the address's failures for that account, but not for other accounts.
 - An IPv6 `/64` network counts as one address.
-- Bans apply to all ports, are kept in memory, and end on restart. The log records the start of a
-  ban, but not the attempts refused during it.
+- Bans apply to all ports, are kept in memory, and end on restart. They also end early if failures
+  from 100,000 other addresses fill the table.
+- The log records the start of a ban, but not the logins refused during it.
 
 ## Home directories
 
