@@ -49,8 +49,11 @@ downloading, over a mix of FTP and FTPS, and verify every file.
 - Over plain FTP, a sender that closes its data connection normally has finished as far as the
   protocol can tell. Clients that need certainty should upload under a temporary name, compare
   `SIZE`, and then rename.
+- Over TLS, a sender must close the TLS connection properly. If it does not, the upload fails with
+  `451`, because a connection that broke looks the same. The old `ftp-ssl` command never does, so it
+  can only download over TLS.
 - `APPE` creates the file if it does not exist. If the existing size cannot be determined, the
-  append must fail (`450`) rather than replace the file.
+  append must fail (`451`) rather than replace the file.
 
 ## Resuming transfers
 

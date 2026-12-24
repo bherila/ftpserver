@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "ftpserver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1380,8 +1380,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "libunftp"
 version = "0.27.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a94f09bd6382697f119a9f5818d41961c70f678ac02e8d1d38dd8fe946e7c4b4"
+source = "git+https://github.com/bherila/libunftp?rev=dcd11f9bb4b0239527842dc0d9e82d93d62c75e1#dcd11f9bb4b0239527842dc0d9e82d93d62c75e1"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -2863,10 +2862,10 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "unftp-core"
 version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01098a2f9ed30ce7c28a7671ba2b644a7239b9a587a97dfa5b37831e373d6c01"
+source = "git+https://github.com/bherila/libunftp?rev=dcd11f9bb4b0239527842dc0d9e82d93d62c75e1#dcd11f9bb4b0239527842dc0d9e82d93d62c75e1"
 dependencies = [
  "async-trait",
+ "bitflags",
  "derive_more",
  "libc",
  "md-5",
