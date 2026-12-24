@@ -277,6 +277,33 @@ class Files(TestCase):
         self.refused(self.ftp.rmd, "d")
         self.refused(self.ftp.rmd, "/")
 
+    def test_relative_paths(self):
+        ftp = self.login("app")
+        ftp.mkd("sub")
+        upload(ftp, "file", b"root")
+        upload(ftp, "sub/file", b"in sub")
+        ftp.cwd("sub")
+        self.assertIn("size=6;", ftp.sendcmd("MLST file").lower())
+        self.assertIn("size=4;", ftp.sendcmd("MLST /file").lower())
+        self.assertIn("file", ftp.sendcmd("STAT ."))
+        ftp.cwd("..")
+        self.assertEqual(ftp.pwd(), "/")
+
+        # Many clients open the data connection first, and then go to the directory of the file.
+        ftp.voidcmd("TYPE I")
+        with socket.create_connection(ftp.makepasv(), 10) as data:
+            ftp.cwd("sub")
+            ftp.sendcmd("RETR file")
+            self.assertEqual(data.recv(100), b"in sub")
+        ftp.voidresp()
+
+    def test_queued_commands_run_in_order(self):
+        ftp = self.login("app")
+        for i in range(10):
+            ftp.sock.sendall(f"MKD q{i}\r\nCWD q{i}\r\nPWD\r\nCDUP\r\nRMD q{i}\r\n".encode())
+            replies = [ftp.getresp()[:3] for _ in range(5)]
+            self.assertEqual(replies[:3] + replies[4:], ["257", "250", "257", "250"])
+
     def test_homes_overlap_and_confine(self):
         root, twin, nested = (self.login(name) for name in ("root", "app2", "nested"))
         self.assertIn("ner", root.nlst("/app/in"), "an empty nested home must be visible")
@@ -485,6 +512,31 @@ class Security(TestCase):
         server.stop()
         self.assertIn("address banned", server.output)
         self.assertLess(len(server.output.splitlines()), 50)
+
+    def test_queued_quit_closes_the_connection(self):
+        """Without an account, a client must not be able to leave connections open for ever."""
+        ban = {"enabled": True, "max_failed_logins": 1, "minutes": 5}
+        server = self.start(auto_ban=ban)
+        self.refused(server.connect, "app", password="wrong")
+
+        def replies(noops):
+            """The codes of the replies, without the end if the server doesn't close the connection."""
+            received = b""
+            with socket.create_connection((HOST, server.port), 5) as client:
+                client.sendall(b"USER app\r\nPASS wrong\r\n" + b"NOOP\r\n" * noops + b"QUIT\r\n")
+                try:
+                    while data := client.recv(65536):
+                        received += data
+                except TimeoutError:
+                    return None
+            return [line[:3] for line in received.decode().splitlines()]
+
+        # The refusal must be ready just when the server gets to QUIT, so see how long it takes first.
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            refusals = [codes.index("530") for codes in pool.map(replies, [400] * 200) if codes and "530" in codes]
+            self.assertTrue(refusals)
+            stuck = list(pool.map(replies, [max(0, at - 2) for at in refusals])).count(None)
+        self.assertEqual(stuck, 0)
 
     def test_password_flood(self):
         """One client's queued guesses must not hold up another client's login."""
