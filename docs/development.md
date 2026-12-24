@@ -16,8 +16,10 @@ cargo build && python3 tests/e2e.py                       # real clients, local 
 scripts/with-garage.sh python3 tests/e2e.py --storage s3  # the same tests on S3
 ```
 
-The end-to-end tests start the real binary and use Python's `ftplib` and `curl`. They need Python
-3.11 or later, `curl` and `openssl`. `with-garage.sh` also needs `garage` 2.3 or later; it starts a
+The end-to-end tests start the real binary and use Python's `ftplib`, `curl`, `lftp`, `wget`
+and the three common versions of the `ftp` command: `tnftp`, `inetutils-ftp` and `ftp-ssl`. They need
+Python 3.11 or later, `curl` and `openssl`. Tests for any other client that is not installed are
+skipped, unless `--require-clients` is given, as in CI. `with-garage.sh` also needs `garage` 2.3 or later; it starts a
 temporary server and removes it afterwards.
 
 To test another S3 service, set `TEST_S3_ENDPOINT`, `TEST_S3_REGION`, `TEST_S3_BUCKET`,

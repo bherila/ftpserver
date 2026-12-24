@@ -33,6 +33,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
       - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Install FTP clients
+        run: sudo apt-get install --yes --no-install-recommends curl lftp wget tnftp inetutils-ftp ftp-ssl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --locked --release --target "$TARGET"
 
@@ -42,9 +44,9 @@ jobs:
           echo "$GARAGE_SHA256  garage" | sha256sum --check
           sudo install -m 755 garage /usr/local/bin/garage
       - name: End-to-end tests, local storage
-        run: python3 tests/e2e.py --binary "target/$TARGET/release/ftpserver"
+        run: python3 tests/e2e.py --binary "target/$TARGET/release/ftpserver" --require-clients
       - name: End-to-end tests, S3
-        run: scripts/with-garage.sh python3 tests/e2e.py --binary "target/$TARGET/release/ftpserver" --storage s3
+        run: scripts/with-garage.sh python3 tests/e2e.py --binary "target/$TARGET/release/ftpserver" --storage s3 --require-clients
 
       - name: Package
         run: |
