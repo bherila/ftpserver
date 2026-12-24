@@ -15,6 +15,9 @@ RestartSec=5
 # Longer than the 20 seconds that running transfers get to finish.
 TimeoutStopSec=30
 
+# Each connection and each open file takes one. The usual limit of 1024 is used up quickly.
+LimitNOFILE=65536
+
 # Creates /var/lib/ftpserver, owned by the service user.
 StateDirectory=ftpserver
 StateDirectoryMode=0750

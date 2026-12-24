@@ -17,7 +17,6 @@ use opendal::{
 use std::{
     fmt::Debug,
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -283,8 +282,6 @@ pub struct Bucket {
     op: Operator,
     /// A client can vanish without the connection ever reporting it. This frees such transfers.
     transfer_timeout: Duration,
-    /// A path whose last lookup failed for a reason other than not existing. See `put`.
-    failed_lookup: Mutex<Option<String>>,
 }
 
 impl Bucket {
@@ -292,7 +289,6 @@ impl Bucket {
         Bucket {
             op,
             transfer_timeout,
-            failed_lookup: Mutex::new(None),
         }
     }
 
@@ -526,12 +522,9 @@ impl StorageBackend<User> for Bucket {
 
     async fn metadata<P: AsRef<Path> + Send + Debug>(&self, user: &User, path: P) -> Result<Meta> {
         let target = target(user, path.as_ref())?;
-        let result = self.lookup(user, &target).await;
-        let failed = matches!(&result, Err(err) if err.kind() == ErrorKind::LocalError);
-        if let Ok(mut slot) = self.failed_lookup.lock() {
-            *slot = failed.then_some(target.key);
-        }
-        result
+        // For APPE, libunftp takes a file that is reported missing to be empty and would replace it, so a
+        // storage fault must never be reported that way.
+        self.lookup(user, &target).await
     }
 
     async fn list<P: AsRef<Path> + Send + Debug>(
@@ -638,18 +631,6 @@ impl StorageBackend<User> for Bucket {
         let target = target(user, path.as_ref())?;
         if !target.rights.has(Rights::WRITE) {
             return Err(denied());
-        }
-        // For APPE, libunftp looks up the file's size and treats any failure as an empty file.
-        // Without this check a brief storage fault would replace the file instead of adding to it.
-        let unknown_size = self
-            .failed_lookup
-            .lock()
-            .is_ok_and(|mut slot| slot.take().as_ref() == Some(&target.key));
-        if start_pos == 0 && unknown_size {
-            return Err(fail(
-                ErrorKind::TransientFileNotAvailable,
-                "could not look up the existing file; try again",
-            ));
         }
         if self.is_dir(&target).await? {
             return Err(fail(

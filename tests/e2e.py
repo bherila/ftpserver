@@ -17,6 +17,7 @@ import json
 import os
 import pathlib
 import random
+import shutil
 import signal
 import socket
 import ssl
@@ -33,7 +34,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PASSWORD = "correct horse"
 HOST = "127.0.0.1"
 MIB = 1024 * 1024
-OPTIONS = argparse.Namespace(binary=str(ROOT / "target/debug/ftpserver"), storage="local")
+OPTIONS = argparse.Namespace(
+    binary=str(ROOT / "target/debug/ftpserver"), storage="local", require_clients=False
+)
 
 
 def free_port():
@@ -237,6 +240,22 @@ class Files(TestCase):
         self.assertTrue(download(self.ftp, "log") == b"one,two," + big)
         self.refused(self.ftp.sendcmd, "REST 4")
 
+    def test_failed_append_keeps_the_file(self):
+        if OPTIONS.storage != "local":
+            self.skipTest("needs a file that can't be looked up, which is easy to make only on disk")
+        upload(self.ftp, "log", b"one,")
+        base = pathlib.Path(self.server.dir.name) / "data/files" / self.server.prefix
+        log = base / "app" / self.work[1:] / "log"
+        log.rename(log.with_name("saved"))
+        log.symlink_to("log")  # A link to itself can't be looked up, not even by root.
+        with self.assertRaisesRegex(ftplib.error_temp, "^451"):
+            upload(self.ftp, "log", b"two,", "APPE")
+        log.with_name("saved").replace(log)
+        self.assertEqual(download(self.ftp, "log"), b"one,")
+        # The failure must not affect the next upload.
+        upload(self.ftp, "log", b"new")
+        self.assertEqual(download(self.ftp, "log"), b"new")
+
     def test_rename(self):
         upload(self.ftp, "a.tmp", b"new")
         upload(self.ftp, "a", b"old")
@@ -276,6 +295,33 @@ class Files(TestCase):
         self.refused(self.ftp.cwd, "d")
         self.refused(self.ftp.rmd, "d")
         self.refused(self.ftp.rmd, "/")
+
+    def test_relative_paths(self):
+        ftp = self.login("app")
+        ftp.mkd("sub")
+        upload(ftp, "file", b"root")
+        upload(ftp, "sub/file", b"in sub")
+        ftp.cwd("sub")
+        self.assertIn("size=6;", ftp.sendcmd("MLST file").lower())
+        self.assertIn("size=4;", ftp.sendcmd("MLST /file").lower())
+        self.assertIn("file", ftp.sendcmd("STAT ."))
+        ftp.cwd("..")
+        self.assertEqual(ftp.pwd(), "/")
+
+        # Many clients open the data connection first, and then go to the directory of the file.
+        ftp.voidcmd("TYPE I")
+        with socket.create_connection(ftp.makepasv(), 10) as data:
+            ftp.cwd("sub")
+            ftp.sendcmd("RETR file")
+            self.assertEqual(data.recv(100), b"in sub")
+        ftp.voidresp()
+
+    def test_queued_commands_run_in_order(self):
+        ftp = self.login("app")
+        for i in range(10):
+            ftp.sock.sendall(f"MKD q{i}\r\nCWD q{i}\r\nPWD\r\nCDUP\r\nRMD q{i}\r\n".encode())
+            replies = [ftp.getresp()[:3] for _ in range(5)]
+            self.assertEqual(replies[:3] + replies[4:], ["257", "250", "257", "250"])
 
     def test_homes_overlap_and_confine(self):
         root, twin, nested = (self.login(name) for name in ("root", "app2", "nested"))
@@ -345,6 +391,182 @@ class Files(TestCase):
         with concurrent.futures.ThreadPoolExecutor(clients) as pool:
             self.assertEqual(list(pool.map(run, range(clients))), [True] * clients)
         self.assertEqual(len(self.ftp.nlst()), clients)
+
+
+class Clients(TestCase):
+    """Clients that people use, each with its own order of commands, reply parser and TLS library."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server([{"name": "app", "home": "/app", "access": "full"}])
+
+    @classmethod
+    def tearDownClass(cls):
+        code = cls.server.stop()
+        assert code == 0, f"exit code {code}\n{cls.server.output}"
+        assert "panicked" not in cls.server.output, cls.server.output
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dir = pathlib.Path(temporary.name)
+        self.files = {
+            "empty": b"",
+            "a file.txt": b"text",
+            "sub/big.bin": random.randbytes(9 * MIB),
+            **{f"many/{i}": str(i).encode() for i in range(30)},
+        }
+        for name, data in self.files.items():
+            path = self.dir / "from" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def run_client(self, name, *args, input=None):
+        if not OPTIONS.require_clients and not shutil.which(name):
+            self.skipTest(f"{name} is not installed")
+        env = {**os.environ, "HOME": str(self.dir), "LC_ALL": "C.UTF-8"}
+        result = subprocess.run(
+            [name, *args], input=input, capture_output=True, text=True, timeout=120,
+            cwd=self.dir, env=env,
+        )  # fmt: skip
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+        return result.stdout
+
+    def assert_copied(self, directory):
+        copied = {
+            str(path.relative_to(directory)): path.read_bytes()
+            for path in directory.rglob("*") if path.is_file()
+        }  # fmt: skip
+        self.assertEqual(copied.keys(), self.files.keys())
+        for name, data in self.files.items():
+            self.assertTrue(copied[name] == data, f"{name} differs")
+
+    def test_curl(self):
+        tls = ["--ssl-reqd", "--cacert", self.server.cert]
+        for number, options in enumerate(
+            ([], ["--ftp-port", "-"], tls, [*tls, "--disable-epsv"], [*tls, "--ftp-port", "-"])
+        ):
+            with self.subTest(options=options):
+                url = f"ftp://localhost:{self.server.port}/curl/{number}/"
+                curl = ["curl", "-sS", "-4", "--max-time", "60", "-u", f"app:{PASSWORD}", *options]
+                source, out = self.dir / "from/sub/big.bin", self.dir / "out"
+                self.run_client(*curl, "--ftp-create-dirs", "-T", source, url)
+                self.run_client(*curl, "-o", out, url + "big.bin")
+                self.assertTrue(out.read_bytes() == source.read_bytes(), "contents differ")
+                self.assertEqual(self.run_client(*curl, "-l", url).split(), ["big.bin"])
+                self.run_client(*curl, "-Q", f"-DELE /curl/{number}/big.bin", url)
+                self.assertEqual(self.run_client(*curl, "-l", url), "")
+
+    def test_classic_ftp(self):
+        """The `ftp` command, which has a separate implementation in each of these packages."""
+        for number, (client, options) in enumerate((
+            ("tnftp", ["-p"]),
+            ("tnftp", ["-A"]),
+            ("inetutils-ftp", ["-p"]),
+            ("inetutils-ftp", ["-A"]),
+            ("ftp-ssl", ["-p", "-z", "nossl"]),
+            ("ftp-ssl", ["-z", "nossl"]),
+        )):  # fmt: skip
+            with self.subTest(client=client, options=options):
+                script = f"""\
+open localhost {self.server.port}
+user app "{PASSWORD}"
+binary
+mkdir ftp{number}
+cd ftp{number}
+put from/sub/big.bin big.tmp
+rename big.tmp big.bin
+put "from/a file.txt" log
+append "from/a file.txt" log
+get big.bin big{number}
+get log log{number}
+get absent absent{number}
+ls
+delete log
+nlist . names{number}
+delete big.bin
+cd ..
+rmdir ftp{number}
+quit
+"""
+                output = self.run_client(client, "-n", "-v", "-i", *options, input=script)
+                got = {name: self.dir / f"{name}{number}" for name in ("big", "log", "names")}
+                for path in got.values():
+                    self.assertTrue(path.exists(), output)
+                self.assertTrue(got["big"].read_bytes() == self.files["sub/big.bin"], output)
+                self.assertEqual(got["log"].read_bytes(), b"texttext", output)
+                self.assertEqual(got["names"].read_text().split(), ["big.bin"], output)
+                self.assertRegex(output, r"-rw-r--r-- .* 8 .* log")
+                self.assertRegex(output, r"(?m)^550 ")
+        self.assertFalse([n for n in self.login("app", self.server).nlst("/") if n.startswith("ftp")])
+
+    def test_ftp_ssl_over_tls(self):
+        """Closes TLS connections without saying so. An upload that was cut off looks the same."""
+        ftp = self.login("app", self.server)
+        ftp.mkd("ssl")
+        upload(ftp, "ssl/old", self.files["sub/big.bin"])
+        tls = ["-z", "secure", "-z", "verify=1", "-z", f"cacert={self.server.cert}"]
+        script = f"""\
+open localhost {self.server.port}
+user app "{PASSWORD}"
+binary
+cd ssl
+get old old
+put from/empty old
+put from/many/1 new
+quit
+"""
+        output = self.run_client("ftp-ssl", "-n", "-v", "-i", "-p", *tls, input=script)
+        self.assertTrue((self.dir / "old").read_bytes() == self.files["sub/big.bin"], output)
+        self.assertEqual(output.count("\n451 "), 2, output)
+        self.assertEqual(ftp.nlst("ssl"), ["old"])
+        self.assertEqual(ftp.size("ssl/old"), len(self.files["sub/big.bin"]))
+
+    def test_lftp(self):
+        for number, (tls, passive, sync) in enumerate(
+            ((True, True, True), (True, False, True), (False, True, True), (True, True, False))
+        ):
+            with self.subTest(tls=tls, passive=passive, sync=sync):
+                back = self.dir / f"back{number}"
+                script = f"""
+                    set cmd:fail-exit yes
+                    set net:max-retries 1
+                    set net:timeout 30
+                    set ssl:ca-file {self.server.cert}
+                    set ftp:ssl-allow {tls}
+                    set ftp:ssl-force {tls}
+                    set ftp:ssl-protect-data {tls}
+                    set ftp:passive-mode {passive}
+                    # Off: send commands without waiting for the replies to earlier ones.
+                    set ftp:sync-mode {sync}
+                    open -u "app,{PASSWORD}" ftp://localhost:{self.server.port}
+                    mirror --reverse --parallel=3 from lftp{number}
+                    mirror --parallel=3 lftp{number} {back}
+                    rm -r lftp{number}
+                """
+                self.run_client("lftp", "--norc", "-c", script)
+                self.assert_copied(back)
+        self.assertFalse([n for n in self.login("app", self.server).nlst("/") if n.startswith("lftp")])
+
+    def test_wget(self):
+        ftp = self.login("app", self.server)
+        for directory in ("wget", "wget/sub", "wget/many"):
+            ftp.mkd(directory)
+        for name, data in self.files.items():
+            upload(ftp, f"wget/{name}", data)
+        for scheme, options in (
+            ("ftp", []),
+            ("ftp", ["--no-passive-ftp"]),
+            ("ftps", [f"--ca-certificate={self.server.cert}"]),
+        ):
+            with self.subTest(scheme=scheme, options=options):
+                back = self.dir / f"{scheme}{len(options)}"
+                url = f"{scheme}://localhost:{self.server.port}/wget/"
+                self.run_client(
+                    "wget", "--no-config", "-nv", "-4", "--tries=1", "--timeout=30", "--user=app",
+                    f"--password={PASSWORD}", "-r", "-nH", "--cut-dirs=1", "-P", back, *options, url,
+                )  # fmt: skip
+                self.assert_copied(back)
 
 
 class Permissions(TestCase):
@@ -486,6 +708,31 @@ class Security(TestCase):
         self.assertIn("address banned", server.output)
         self.assertLess(len(server.output.splitlines()), 50)
 
+    def test_queued_quit_closes_the_connection(self):
+        """Without an account, a client must not be able to leave connections open for ever."""
+        ban = {"enabled": True, "max_failed_logins": 1, "minutes": 5}
+        server = self.start(auto_ban=ban)
+        self.refused(server.connect, "app", password="wrong")
+
+        def replies(noops):
+            """The codes of the replies, without the end if the server doesn't close the connection."""
+            received = b""
+            with socket.create_connection((HOST, server.port), 5) as client:
+                client.sendall(b"USER app\r\nPASS wrong\r\n" + b"NOOP\r\n" * noops + b"QUIT\r\n")
+                try:
+                    while data := client.recv(65536):
+                        received += data
+                except TimeoutError:
+                    return None
+            return [line[:3] for line in received.decode().splitlines()]
+
+        # The refusal must be ready just when the server gets to QUIT, so see how long it takes first.
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            refusals = [codes.index("530") for codes in pool.map(replies, [400] * 200) if codes and "530" in codes]
+            self.assertTrue(refusals)
+            stuck = list(pool.map(replies, [max(0, at - 2) for at in refusals])).count(None)
+        self.assertEqual(stuck, 0)
+
     def test_password_flood(self):
         """One client's queued guesses must not hold up another client's login."""
         other = free_port()
@@ -530,5 +777,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--binary", default=OPTIONS.binary)
     parser.add_argument("--storage", choices=["local", "s3"], default="local")
+    parser.add_argument("--require-clients", action="store_true", help="fail if a client is missing")
     OPTIONS, rest = parser.parse_known_args()
     unittest.main(argv=[sys.argv[0], *rest])
