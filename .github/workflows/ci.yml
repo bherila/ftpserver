@@ -29,3 +29,24 @@ jobs:
 
   build:
     uses: ./.github/workflows/build.yml
+
+  libunftp-candidate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # Test the security fixes in Cloudinvoke/libunftp#704 alongside our shipped pin.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bherila/libunftp
+          ref: 8bf3ea10a1e0a1d81aaec81c436328df62a1a150
+          path: libunftp
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install FTP clients
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends curl lftp wget tnftp inetutils-ftp ftp-ssl
+      - name: Test the server with the candidate library on local storage
+        run: python3 scripts/test-libunftp.py libunftp --require-clients
