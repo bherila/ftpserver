@@ -607,6 +607,28 @@ class Permissions(TestCase):
         self.refused(self.ftp.rmd, "/pub/deep")
         self.refused(self.ftp.rename, "/pub/deep/f", "/inbox/drafts/f")
 
+    def test_shared_home_publication(self):
+        """A sync client keeps reading while another account publishes a replacement."""
+        publisher = self.login("admin", tls=True)
+        publisher.cwd("/u/pub")
+        self.ftp.cwd("/pub")
+        upload(publisher, "report.bin", b"original")
+        upload(publisher, "report.tmp", b"first\x00")
+        upload(publisher, "report.tmp", b"second\xff", "APPE")
+        expected = b"first\x00second\xff"
+        self.assertEqual(publisher.size("report.tmp"), len(expected))
+        self.assertEqual(download(self.ftp, "report.bin"), b"original")
+
+        publisher.rename("report.tmp", "report.bin")
+        self.assertEqual(download(self.ftp, "report.bin"), expected)
+        self.assertNotIn("report.tmp", dict(self.ftp.mlsd()))
+        for command in ("STOR", "APPE"):
+            with self.subTest(command=command):
+                self.assertRegex(self.refused(upload, self.ftp, "report.bin", b"unwanted", command), "^550 ")
+                self.assertEqual(download(self.ftp, "report.bin"), expected)
+        upload(publisher, "report.bin", b"!", "APPE")
+        self.assertEqual(download(self.ftp, "report.bin"), expected + b"!")
+
     def test_upload_only(self):
         upload(self.ftp, "/inbox/new", b"x")
         self.assertIn("new", self.ftp.nlst("/inbox"))
