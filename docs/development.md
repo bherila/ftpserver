@@ -31,6 +31,22 @@ under a random `e2e-` prefix and leave it there.
 `.github/workflows/ci.yml` runs on every pull request and on `main`: formatting, lints with
 warnings as errors, unit tests, and the end-to-end tests on local storage and on Garage.
 
+The Linux ARM64 job `libunftp-candidate` also builds the server against a second revision of
+libunftp and runs the client suite on local storage. This lets us check a proposed dependency
+update while the ordinary builds still exercise the version in `Cargo.lock`. The candidate is
+pinned to [upstream PR 704](https://github.com/Cloudinvoke/libunftp/pull/704) at `8bf3ea1`.
+Update the checkout SHA in `ci.yml` and this reference together to test a new candidate.
+
+For a local checkout of the library, the same script accepts the arguments of `tests/e2e.py`:
+
+```sh
+python3 scripts/test-libunftp.py ../libunftp Permissions.test_shared_home_publication
+```
+
+This builds in `target/interop` with a temporary copy of the manifest and lockfile. The script
+checks that Cargo used both local crates. The test keeps a reader connected while an FTPS
+publisher appends and renames a file, then checks that refused writes leave the file intact.
+
 ## Releases
 
 Set `version` in `Cargo.toml`, then push a matching tag such as `v0.1.0`.
